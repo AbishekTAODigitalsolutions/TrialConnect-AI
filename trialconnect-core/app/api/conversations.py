@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,11 +24,8 @@ from app.schemas.conversation import (
 )
 from app.services.patient_auth import require_patient
 from app.services.coordinator_auth import require_coordinator
-from app.services.study_faq import (
-    AssistantConfigurationError,
-    AssistantProviderError,
-    generate_study_answer,
-)
+from app.services.study_faq import AssistantConfigurationError, AssistantProviderError
+from app.services.study_document_assistant import generate_trial_document_answer
 
 patient_router = APIRouter(prefix="/messages", tags=["patient conversations"])
 coordinator_router = APIRouter(prefix="/coordinator/patients", tags=["coordinator conversations"])
@@ -40,10 +38,14 @@ async def _get_messages(
     patient_id: UUID,
     session: AsyncSession,
     limit: int,
+    *,
+    include_assistant_drafts: bool = False,
 ) -> list[ConversationMessage]:
+    query = select(ConversationMessage).where(ConversationMessage.patient_id == patient_id)
+    if not include_assistant_drafts:
+        query = query.where(ConversationMessage.sender != "assistant")
     result = await session.scalars(
-        select(ConversationMessage)
-        .where(ConversationMessage.patient_id == patient_id)
+        query
         .order_by(ConversationMessage.created_at, ConversationMessage.id)
         .limit(limit)
     )
@@ -122,7 +124,7 @@ async def coordinator_messages(
     patient = await session.get(Patient, patient_id)
     if patient is None:
         raise HTTPException(status_code=404, detail="Patient not found.")
-    return await _get_messages(patient.id, session, limit)
+    return await _get_messages(patient.id, session, limit, include_assistant_drafts=True)
 
 
 @coordinator_notification_router.get(
@@ -237,17 +239,70 @@ async def coordinator_send_message(
 @faq_router.post("/faq", response_model=AssistantAnswer)
 async def ask_study_faq(
     request: AssistantQuestion,
-    _patient: Patient = Depends(require_patient),
+    patient: Patient = Depends(require_patient),
+    session: AsyncSession = Depends(get_db),
 ) -> AssistantAnswer:
     try:
-        answer = await generate_study_answer(request.question)
+        answer = await generate_trial_document_answer(request.question, patient, session)
     except AssistantConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except AssistantProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    handoff_categories = {
+        "appointments",
+        "coordinator_redirect",
+        "medical_redirect",
+        "safety_escalation",
+    }
+    if answer.category in handoff_categories:
+        handoff_time = datetime.now(UTC)
+        session.add_all(
+            [
+                ConversationMessage(
+                    patient_id=patient.id,
+                    sender="patient",
+                    body=request.question,
+                    created_at=handoff_time,
+                ),
+                ConversationMessage(
+                    patient_id=patient.id,
+                    sender="assistant",
+                    body=answer.answer,
+                    created_at=handoff_time + timedelta(microseconds=1),
+                ),
+            ]
+        )
+        try:
+            await session.commit()
+        except SQLAlchemyError as exc:
+            await session.rollback()
+            audit_logger.exception(
+                "study_faq_handoff_failed",
+                patient_id=str(patient.id),
+                category=answer.category,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Could not forward the question and suggested reply to your study coordinator.",
+            ) from exc
+
     audit_logger.info(
         "study_faq_answered",
         category=answer.category,
         source_count=len(answer.sources),
     )
+    if answer.category in handoff_categories:
+        immediate_safety_guidance = (
+            answer.category == "safety_escalation"
+            and "Do not wait for an assistant response." in answer.answer
+        )
+        if not immediate_safety_guidance:
+            return AssistantAnswer(
+                answer=(
+                    "Your question has been sent to your study coordinator for review. "
+                    "The assistant's suggested reply has not been sent to you."
+                ),
+                category="coordinator_redirect",
+            )
     return answer

@@ -26,6 +26,8 @@ from app.api.conversations import (
     patient_router as patient_conversations_router,
 )
 from app.api.participants import router as patients_router
+from app.api.study_documents import router as study_documents_router
+from app.api.studies import router as studies_router
 from app.config import settings
 from app.database import check_database, check_vector_extension
 from app.dependencies import check_redis
@@ -61,6 +63,8 @@ app.include_router(coordinator_conversations_router, prefix="/api/v1")
 app.include_router(coordinator_notification_router, prefix="/api/v1")
 app.include_router(faq_router, prefix="/api/v1")
 app.include_router(patients_router, prefix="/api/v1/patients")
+app.include_router(study_documents_router, prefix="/api/v1")
+app.include_router(studies_router, prefix="/api/v1")
 app.include_router(
     patients_router,
     prefix="/api/v1/participants",

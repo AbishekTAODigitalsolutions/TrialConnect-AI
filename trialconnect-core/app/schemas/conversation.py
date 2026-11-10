@@ -24,7 +24,7 @@ class MessageRead(BaseModel):
 
     id: UUID
     patient_id: UUID
-    sender: Literal["patient", "coordinator"]
+    sender: Literal["patient", "coordinator", "assistant"]
     body: str
     created_at: datetime
     read_at: datetime | None

@@ -12,9 +12,11 @@ from app.main import app
 from app.models.conversation import ConversationMessage
 from app.models.coordinator_account import CoordinatorAccount, CoordinatorAuditEvent
 from app.models.participant import Patient
+from app.schemas.conversation import AssistantAnswer
 from app.services.coordinator_auth import require_coordinator
 from app.services.patient_auth import require_patient
 from app.services.study_faq import answer_study_question
+from app.api import conversations
 
 
 PATIENT_ID = UUID("00000000-0000-0000-0000-000000000001")
@@ -81,6 +83,9 @@ class ConversationSessionStub:
         query_text = str(query)
         params = query.compile().params.values()
         filtered = list(self.messages)
+        if "conversation_messages.sender !=" in query_text:
+            sender = next(value for value in params if isinstance(value, str))
+            filtered = [message for message in filtered if message.sender != sender]
         if "conversation_messages.sender =" in query_text:
             sender = next(value for value in params if isinstance(value, str))
             filtered = [message for message in filtered if message.sender == sender]
@@ -120,7 +125,7 @@ class ConversationSessionStub:
         else:
             self.audit_events.append(message)
 
-    def add_all(self, values: list[CoordinatorAuditEvent]) -> None:
+    def add_all(self, values: list[ConversationMessage | CoordinatorAuditEvent]) -> None:
         for value in values:
             self.add(value)
 
@@ -232,15 +237,31 @@ def test_patient_message_rejects_blank_body(conversation_client: TestClient) -> 
 
 def test_patient_messages_require_login(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "AUTH_SECRET", "s" * 48)
-    with TestClient(app) as client:
-        response = client.get("/api/v1/messages")
-    assert response.status_code == 401
+
+    async def override_get_db():
+        yield None
+
+    async def skip_admin_bootstrap() -> None:
+        return None
+
+    app.dependency_overrides[get_db] = override_get_db
+    from app import main
+
+    original_bootstrap = main.bootstrap_coordinator_admin
+    main.bootstrap_coordinator_admin = skip_admin_bootstrap
+    try:
+        with TestClient(app) as client:
+            response = client.get("/api/v1/messages")
+        assert response.status_code == 401
+    finally:
+        main.bootstrap_coordinator_admin = original_bootstrap
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_study_faq_redirects_medical_questions() -> None:
     response = answer_study_question("Should I change my medication dose?")
     assert response.category == "medical_redirect"
-    assert "interpret personal symptoms" in response.answer
+    assert "assess personal symptoms" in response.answer
 
 
 def test_study_faq_answers_only_bounded_study_information() -> None:
@@ -249,19 +270,63 @@ def test_study_faq_answers_only_bounded_study_information() -> None:
     assert response.automated is True
 
 
-def test_study_faq_api_reports_missing_ollama_configuration(
+def test_study_faq_api_uses_only_matching_approved_trial_documents(
     conversation_client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(settings, "LLM_ENABLED", True)
-    monkeypatch.setattr(settings, "LLM_PROVIDER", "ollama")
-    monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "")
-    monkeypatch.setattr(settings, "OLLAMA_MODEL", "")
-
     response = conversation_client.post(
         "/api/v1/assistant/faq",
         json={"question": "What does the portal's teal color represent?"},
     )
 
-    assert response.status_code == 503
-    assert "OLLAMA_BASE_URL" in response.json()["detail"]
+    assert response.status_code == 200
+    assert response.json()["category"] == "coordinator_redirect"
+    assert "sent to your study coordinator for review" in response.json()["answer"]
+    assert "approved documents for your active clinical trial" not in response.json()["answer"]
+
+    patient_history = conversation_client.get("/api/v1/messages")
+    assert [message["sender"] for message in patient_history.json()] == ["patient"]
+
+    coordinator_history = conversation_client.get(
+        f"/api/v1/coordinator/patients/{PATIENT_ID}/messages"
+    )
+    assert [message["sender"] for message in coordinator_history.json()] == ["patient", "assistant"]
+    assert "approved documents for your active clinical trial" in coordinator_history.json()[1]["body"]
+
+
+def test_study_faq_sends_document_answer_to_coordinator_for_review_only(
+    conversation_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def answer_from_document(
+        _question: str,
+        _patient: Patient,
+        _session: object,
+    ) -> AssistantAnswer:
+        return AssistantAnswer(
+            answer=(
+                "The approved study document says dizziness may occur. "
+                "Contact your study coordinator promptly. Source: patient-handbook.pdf, page 4."
+            ),
+            category="safety_escalation",
+        )
+
+    monkeypatch.setattr(conversations, "generate_trial_document_answer", answer_from_document)
+    response = conversation_client.post(
+        "/api/v1/assistant/faq",
+        json={"question": "After taking the vaccination feeling dizziness"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["category"] == "coordinator_redirect"
+    assert "not been sent to you" in response.json()["answer"]
+    assert "dizziness may occur" not in response.json()["answer"]
+
+    patient_history = conversation_client.get("/api/v1/messages")
+    assert [message["sender"] for message in patient_history.json()] == ["patient"]
+    assert "dizziness may occur" not in str(patient_history.json())
+
+    coordinator_history = conversation_client.get(
+        f"/api/v1/coordinator/patients/{PATIENT_ID}/messages"
+    )
+    assert [message["sender"] for message in coordinator_history.json()] == ["patient", "assistant"]
+    assert "dizziness may occur" in coordinator_history.json()[1]["body"]

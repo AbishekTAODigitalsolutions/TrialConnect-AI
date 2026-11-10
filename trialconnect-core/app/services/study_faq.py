@@ -10,9 +10,10 @@ from app.config import settings
 from app.schemas.conversation import AssistantAnswer
 
 MEDICAL_REDIRECT = (
-    "I can provide brief, general explanations of medical terms, but I can’t interpret personal symptoms "
-    "or test results, diagnose a condition, or recommend treatment. Please contact your healthcare provider "
-    "or study coordinator about personal concerns."
+    "I’m glad you reached out. I can help with general study information, but I can’t assess personal symptoms "
+    "or test results, diagnose a condition, or recommend changes to your medicine or treatment. Please contact "
+    "your study coordinator or healthcare provider for guidance; for urgent medical concerns, contact local "
+    "emergency services."
 )
 MEDICAL_BRIEFING_QUESTION = re.compile(
     r"^\s*(?:what\s+(?:is|are|does)\b|define\b|explain\b|briefly\s+explain\b|"
@@ -104,8 +105,8 @@ def answer_study_question(question: str) -> AssistantAnswer:
 
     return AssistantAnswer(
         answer=(
-            "I don’t have an approved answer for that question. Please send your study coordinator a message. "
-            "I can’t provide medical advice."
+            "Thanks for asking. I don’t have an approved answer for that question yet. Please send your study "
+            "coordinator a message so they can help. I can’t provide medical advice."
         ),
         category="coordinator_redirect",
     )
@@ -145,7 +146,9 @@ async def generate_study_answer(question: str) -> AssistantAnswer:
     approved_answers = {category: answer for _, category, answer in FAQ_ENTRIES}
     category_names = [*approved_answers, "medical_education", "coordinator_redirect"]
     instructions = (
-        "Classify the question into one category. Use an approved FAQ category only when its answer "
+        "Use a warm, calm, supportive, and encouraging tone. Acknowledge the question and make the next "
+        "step clear, without offering false reassurance. Classify the question into one category. "
+        "Use an approved FAQ category only when its answer "
         "directly addresses the question. Use medical_education only to give a brief, general explanation "
         "of a medical term or condition. For medical_education, write a neutral explanation in at most "
         "two short sentences in the explanation field. Do not assess an individual, infer a diagnosis, "

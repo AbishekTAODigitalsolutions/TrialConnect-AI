@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models.coordinator_account import CoordinatorAccount
 from app.models.participant import Patient
+from app.models.study import Study
 from app.schemas.participant import PatientRead, PatientUpdate
 from app.services.coordinator_auth import require_coordinator
 
@@ -65,6 +66,13 @@ async def update_patient(
     patient = await session.get(Patient, patient_id)
     if patient is None:
         raise HTTPException(status_code=404, detail="Patient not found.")
+    if "study_id" in patient_data.model_fields_set:
+        study = await session.get(Study, patient_data.study_id)
+        if study is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Study not found. Create it in the Studies section before assigning a patient.",
+            )
     for field, value in patient_data.model_dump(exclude_unset=True).items():
         setattr(patient, field, value)
     if "email" in patient_data.model_fields_set:

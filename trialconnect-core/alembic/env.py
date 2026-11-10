@@ -14,6 +14,8 @@ from app.models import conversation as conversation_models
 from app.models import coordinator_account as coordinator_models
 from app.models import patient_account as patient_account_models
 from app.models import participant as patient_models
+from app.models import study_document as study_document_models
+from app.models import study as study_models
 
 config = context.config
 

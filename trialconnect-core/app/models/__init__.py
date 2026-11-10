@@ -7,6 +7,8 @@ from app.models.coordinator_account import (
 from app.models.conversation import ConversationMessage, CoordinatorMessageRead
 from app.models.appointment import Appointment, AppointmentEmailDelivery, PatientNotification
 from app.models.participant import Patient, Participant
+from app.models.study_document import StudyDocument
+from app.models.study import Study
 
 __all__ = [
     "Appointment",
@@ -20,4 +22,6 @@ __all__ = [
     "PatientAccount",
     "PatientNotification",
     "Participant",
+    "StudyDocument",
+    "Study",
 ]

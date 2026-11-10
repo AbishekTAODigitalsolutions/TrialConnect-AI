@@ -407,7 +407,9 @@ export default function App() {
       if (!response.ok) throw new Error(responseMessage(data, 'Could not forward your question to the coordinator.'));
       setMessages((current) => [...current, data as PatientMessage]);
       setChatNotice(
-        reason
+        reason === 'safety_escalation'
+          ? 'Your question and the study-document guidance have also been sent to your study coordinator.'
+          : reason
           ? `The assistant is unavailable, so your question was sent to your study coordinator.`
           : `The assistant could not answer that. Your question was sent to your study coordinator.`,
       );
@@ -415,7 +417,6 @@ export default function App() {
 
     try {
       let answer: AssistantAnswer | null = null;
-      let assistantUnavailable = false;
       try {
         const assistantResponse = await fetch(`${CORE_API_URL}/assistant/faq`, {
           method: 'POST',
@@ -429,15 +430,21 @@ export default function App() {
         const assistantData = await assistantResponse.json();
         if (assistantResponse.ok) {
           answer = assistantData as AssistantAnswer;
-        } else {
-          assistantUnavailable = true;
         }
       } catch {
-        assistantUnavailable = true;
+        // The question is still forwarded below when the assistant is unavailable.
       }
 
-      if (!answer || COORDINATOR_HANDOFF_CATEGORIES.includes(answer.category)) {
-        await forwardToCoordinator(assistantUnavailable ? 'assistant_unavailable' : undefined);
+      if (!answer) {
+        await forwardToCoordinator('assistant_unavailable');
+        return;
+      }
+
+      if (COORDINATOR_HANDOFF_CATEGORIES.includes(answer.category)) {
+        setFaqConversation((current) => [
+          ...current,
+          { id: crypto.randomUUID(), question, created_at: new Date().toISOString(), answer },
+        ]);
         return;
       }
 
@@ -596,7 +603,7 @@ export default function App() {
                     </div>
                     <div className="min-w-0">
                       <h2 className="truncate text-base font-bold text-slate-900 sm:text-lg">Messages & study assistant</h2>
-                      <p className="mt-0.5 text-xs text-slate-500">AI answers common questions; other questions go to your coordinator.</p>
+                      <p className="mt-0.5 text-xs text-slate-500">We’re here to help with study questions; your coordinator can support you when a question needs a personal response.</p>
                     </div>
                   </div>
                   <button className="shrink-0 rounded-lg px-3 py-2 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40 sm:text-sm" disabled={loadingMessages || faqLoading} onClick={() => void loadMessages()} type="button">
@@ -615,7 +622,7 @@ export default function App() {
                         </svg>
                       </div>
                       <h3 className="mt-5 text-center text-2xl font-bold tracking-tight text-slate-900">How can we help?</h3>
-                      <p className="mx-auto mt-2 max-w-lg text-center text-sm leading-6 text-slate-500">Ask a common study question and the assistant can answer. If it can’t help, your question will be sent to your coordinator.</p>
+                      <p className="mx-auto mt-2 max-w-lg text-center text-sm leading-6 text-slate-500">Ask us about your study. If we can’t answer, we’ll help connect you with your coordinator.</p>
                       <div className="mt-6 grid gap-2 sm:grid-cols-3">
                         {FAQ_STARTER_QUESTIONS.map((question) => (
                           <button className="rounded-xl border border-slate-200 bg-white p-3 text-left text-xs font-medium leading-5 text-slate-700 shadow-sm transition hover:border-teal-300 hover:bg-teal-50/50 hover:text-teal-900 disabled:opacity-50 sm:text-sm" disabled={faqLoading} key={question} onClick={() => void sendChatQuestion(question)} type="button">
@@ -665,7 +672,7 @@ export default function App() {
                   <form className="mx-auto max-w-3xl" onSubmit={sendMessage}>
                     <label className="sr-only" htmlFor="messages-chat-input">Ask a question or message your coordinator</label>
                     <div className="flex items-end gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm transition focus-within:border-teal-400 focus-within:ring-4 focus-within:ring-teal-500/10">
-                      <textarea className="max-h-32 min-h-11 flex-1 resize-y border-0 bg-transparent px-3 py-2.5 text-sm leading-5 text-slate-800 outline-none placeholder:text-slate-400 focus:ring-0" disabled={faqLoading} id="messages-chat-input" maxLength={1000} onChange={(event) => setMessageDraft(event.target.value)} placeholder="Ask a question about your study..." required rows={1} value={messageDraft} />
+                      <textarea className="max-h-32 min-h-11 flex-1 resize-y border-0 bg-transparent px-3 py-2.5 text-sm leading-5 text-slate-800 outline-none placeholder:text-slate-400 focus:ring-0" disabled={faqLoading} id="messages-chat-input" maxLength={1000} onChange={(event) => setMessageDraft(event.target.value)} placeholder="Ask about your study or message your coordinator..." required rows={1} value={messageDraft} />
                       <button aria-label="Send question" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-teal-700 text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-300" disabled={faqLoading || !messageDraft.trim()} type="submit">
                         {faqLoading ? <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" /> : (
                           <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5" aria-hidden="true">
@@ -674,7 +681,7 @@ export default function App() {
                         )}
                       </button>
                     </div>
-                    <p className="mt-2 text-center text-[11px] leading-4 text-slate-400">Common questions may be answered by AI; questions it can’t answer go to your coordinator. Don’t include sensitive health information or emergencies.</p>
+                    <p className="mt-2 text-center text-[11px] leading-4 text-slate-400">Study answers use approved documents matched to your trial. Possible side-effect questions are also sent to your coordinator. For urgent symptoms, contact local emergency services now.</p>
                   </form>
                 </div>
               </section>

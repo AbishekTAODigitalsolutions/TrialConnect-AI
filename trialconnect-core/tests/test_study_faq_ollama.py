@@ -75,6 +75,7 @@ async def test_ollama_answer_uses_local_chat_api(monkeypatch: pytest.MonkeyPatch
         "coordinator_redirect",
     ]
     assert [item["role"] for item in fake_client.request_json["messages"]] == ["system", "user"]
+    assert "warm, calm, supportive, and encouraging tone" in fake_client.request_json["messages"][0]["content"]
 
 
 @pytest.mark.asyncio
@@ -148,7 +149,7 @@ async def test_personal_medical_question_is_redirected_without_ollama(
     answer = await generate_study_answer("What does my headache mean?")
 
     assert answer.category == "medical_redirect"
-    assert "interpret personal symptoms" in answer.answer
+    assert "assess personal symptoms" in answer.answer
 
 
 @pytest.mark.asyncio

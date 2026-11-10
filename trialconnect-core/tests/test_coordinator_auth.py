@@ -18,6 +18,7 @@ from app.schemas.coordinator_auth import (
 )
 from app.api.coordinator_auth import (
     decide_coordinator_access_request,
+    _notify_admin_of_access_request,
     submit_coordinator_access_request,
 )
 from app.services.coordinator_auth import require_admin
@@ -176,6 +177,37 @@ def test_access_request_email_notifies_admin_without_applicant_password(
     assert message["Reply-To"] == "new.coordinator@example.test"
     assert "New Coordinator" in message.get_content()
     assert "private-password-123" not in message.as_string()
+
+
+@pytest.mark.asyncio
+async def test_access_request_notification_is_skipped_when_smtp_is_not_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "COORDINATOR_ADMIN_EMAIL", "")
+    monkeypatch.setattr(settings, "SMTP_ENABLED", False)
+    access_request = CoordinatorAccessRequest(
+        email="new.coordinator@example.test",
+        full_name="New Coordinator",
+        password_hash="hashed-password",
+        status="pending",
+        notification_status="pending",
+        created_at=datetime.now(UTC),
+    )
+
+    class NotificationSession:
+        def __init__(self) -> None:
+            self.commit_count = 0
+
+        async def commit(self) -> None:
+            self.commit_count += 1
+
+    session = NotificationSession()
+
+    result = await _notify_admin_of_access_request(access_request, session)
+
+    assert result == "not_configured"
+    assert access_request.notification_status == "not_configured"
+    assert session.commit_count == 1
 
 
 @pytest.mark.asyncio

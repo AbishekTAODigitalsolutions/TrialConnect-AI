@@ -10,6 +10,7 @@ from app.database import get_db
 from app.main import app
 from app.models.patient_account import PatientAccount
 from app.models.participant import Patient
+from app.models.study import Study
 from app.models.coordinator_account import CoordinatorAccount
 from app.services.coordinator_auth import require_coordinator
 from app.services.patient_auth import verify_password
@@ -45,6 +46,14 @@ class SessionStub:
             )
         }
         self.accounts: list[PatientAccount] = []
+        self.studies: dict[str, Study] = {
+            "TRIAL-2026": Study(
+                study_id="TRIAL-2026",
+                name="Trial 2026",
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            )
+        }
 
     async def execute(self, _query: object) -> ScalarResult:
         return ScalarResult(list(self.patients.values()))
@@ -72,8 +81,10 @@ class SessionStub:
     async def flush(self) -> None:
         return None
 
-    async def get(self, _model: type[Patient], patient_id: UUID) -> Patient | None:
-        return self.patients.get(patient_id)
+    async def get(self, model: type[Patient] | type[Study], identifier: UUID | str) -> Patient | Study | None:
+        if model is Study:
+            return self.studies.get(str(identifier))
+        return self.patients.get(identifier) if isinstance(identifier, UUID) else None
 
     async def commit(self) -> None:
         now = datetime.now(UTC)
@@ -138,6 +149,38 @@ def test_patient_management(client: TestClient) -> None:
     list_response = client.get("/api/v1/patients", params={"is_active": False})
     assert list_response.status_code == 200
     assert [item["id"] for item in list_response.json()] == [patient_id]
+
+
+def test_coordinator_can_assign_patient_trial_document_context(client: TestClient) -> None:
+    patient_id = "00000000-0000-0000-0000-000000000001"
+    response = client.patch(
+        f"/api/v1/patients/{patient_id}",
+        json={
+            "study_id": "TRIAL-2026",
+            "protocol_id": "PROTOCOL-4",
+            "drug_id": "DRUG-KEY",
+            "study_arm": "Arm B",
+            "site_id": "SITE-003",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["study_id"] == "TRIAL-2026"
+    assert response.json()["protocol_id"] == "PROTOCOL-4"
+    assert response.json()["drug_id"] == "DRUG-KEY"
+    assert response.json()["study_arm"] == "Arm B"
+    assert response.json()["site_id"] == "SITE-003"
+
+
+def test_coordinator_cannot_assign_patient_to_unregistered_study(client: TestClient) -> None:
+    patient_id = "00000000-0000-0000-0000-000000000001"
+    response = client.patch(
+        f"/api/v1/patients/{patient_id}",
+        json={"study_id": "NOT-REGISTERED"},
+    )
+
+    assert response.status_code == 404
+    assert "Create it in the Studies section" in response.json()["detail"]
 
 
 def test_patient_management_has_legacy_route_alias(client: TestClient) -> None:

@@ -35,11 +35,15 @@ services:
     container_name: trialconnect-core
     env_file:
       - .env
+    environment:
+      STUDY_DOCUMENT_STORAGE_PATH: /data/study-documents
     depends_on:
       task-broker:
         condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - study_documents:/data/study-documents
     command: >
       sh -c "until python -c \"import os,socket; s=socket.socket(); s.settimeout(2); s.connect((os.environ.get('POSTGRES_HOST','clinical-data-store'), int(os.environ.get('POSTGRES_PORT','5432')))); s.close(); print('db ready')\"; do echo 'Waiting for PostgreSQL'; sleep 2; done; until python -c \"import socket; s=socket.socket(); s.settimeout(2); s.connect(('task-broker', 6379)); s.close(); print('redis ready')\"; do echo 'Waiting for Redis'; sleep 2; done; alembic upgrade head && python -m app.database.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     healthcheck:
@@ -95,3 +99,4 @@ services:
 
 volumes:
   pgdata:
+  study_documents:
