@@ -1,7 +1,7 @@
 import re
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
 
 
 class Settings(BaseSettings):
@@ -24,9 +24,9 @@ class Settings(BaseSettings):
     REQUIRE_PGVECTOR: bool = True
     AUTH_SECRET: str = ""
     AUTH_TOKEN_TTL_SECONDS: int = 3600
-    COORDINATOR_ADMIN_EMAIL: str = "abishek.thayappan@taodigitalsolutions.com"
+    COORDINATOR_ADMIN_EMAIL: str = ""
     COORDINATOR_ADMIN_NAME: str = "Clinical Connect Administrator"
-    COORDINATOR_ADMIN_PASSWORD: str = "1Tj17cs002$123456"
+    COORDINATOR_ADMIN_PASSWORD: str = ""
     DEFAULT_STUDY_ID: str = "STUDY-001"
     DEFAULT_SITE_ID: str = "SITE-01"
     STUDY_DOCUMENT_STORAGE_PATH: str = "/data/study-documents"
@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     SMTP_USE_STARTTLS: bool = True
     REDIS_HOST: str = "task-broker"
     REDIS_PORT: int = 6379
+    REDIS_URL: str = ""
+    DATABASE_URL: str = ""
     LLM_ENABLED: bool = False
     LLM_PROVIDER: str = "ollama"
     OLLAMA_BASE_URL: str = "http://host.docker.internal:11434"
@@ -49,6 +51,11 @@ class Settings(BaseSettings):
 
     @property
     def database_url(self) -> URL:
+        if self.DATABASE_URL.strip():
+            url = make_url(self.DATABASE_URL.strip())
+            if url.drivername in {"postgres", "postgresql"}:
+                url = url.set(drivername="postgresql+psycopg")
+            return url
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.POSTGRES_SCHEMA):
             raise ValueError("POSTGRES_SCHEMA must be a valid unquoted PostgreSQL identifier")
         return URL.create(
@@ -63,6 +70,8 @@ class Settings(BaseSettings):
 
     @property
     def redis_url(self) -> str:
+        if self.REDIS_URL.strip():
+            return self.REDIS_URL.strip()
         return f"redis://{self.REDIS_HOST}:{self.REDIS_PORT}/0"
 
     @property

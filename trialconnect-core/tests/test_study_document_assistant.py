@@ -44,22 +44,27 @@ class FakePdfReader:
 
 
 class FakeOllamaResponse:
+    def __init__(self, content: str | None = None) -> None:
+        self.content = content or (
+            '{"answer":"The study document lists rash as a possible side effect. Contact your '
+            'study coordinator promptly.","citations":["D1-P1"],"confidence":"Medium"}'
+        )
+
     def raise_for_status(self) -> None:
         return None
 
     def json(self) -> object:
         return {
             "message": {
-                "content": (
-                    '{"answer":"The study document lists rash as a possible side effect. Contact your '
-                    'study coordinator promptly.","citations":["D1-P1"],"confidence":"Medium"}'
-                )
+                "content": self.content
             }
         }
 
 
 class FakeOllamaClient:
-    request_json: dict[str, Any] | None = None
+    def __init__(self, response_content: str | None = None) -> None:
+        self.request_json: dict[str, Any] | None = None
+        self.response_content = response_content
 
     async def __aenter__(self) -> FakeOllamaClient:
         return self
@@ -69,7 +74,7 @@ class FakeOllamaClient:
 
     async def post(self, _url: str, *, json: dict[str, Any]) -> FakeOllamaResponse:
         self.request_json = json
-        return FakeOllamaResponse()
+        return FakeOllamaResponse(self.response_content)
 
 
 class ScalarResult:
@@ -216,13 +221,17 @@ async def test_no_matching_approved_documents_returns_exact_escalation(
 
 
 @pytest.mark.asyncio
-async def test_vaccine_dizziness_uses_cdc_document_wording_without_llm_inference(
+async def test_relevant_vaccine_question_gets_dynamic_cited_draft_from_ollama(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "cdc-vaccine.pdf").write_bytes(b"test")
     document = make_document("cdc-vaccine.pdf")
-    document.original_filename = "cdc-vaccine.pdf"
+    document.original_filename = "CDC-COVID-Vaccine-Safety-Summary.pdf"
+    fake_client = FakeOllamaClient(
+        '{"answer":"The reference notes that fainting can occur after vaccination and advises telling '
+        'the vaccination provider if you feel dizzy.","citations":["D1-P1"],"confidence":"High"}'
+    )
 
     class CdcPdfReader:
         is_encrypted = False
@@ -231,12 +240,13 @@ async def test_vaccine_dizziness_uses_cdc_document_wording_without_llm_inference
         def __init__(self, _file_path: Path, *, strict: bool) -> None:
             assert strict is True
 
-    def unexpected_ai_call(**_kwargs: object) -> None:
-        raise AssertionError("This source-specific dizziness answer must not be paraphrased by the LLM")
-
     monkeypatch.setattr(settings, "STUDY_DOCUMENT_STORAGE_PATH", str(tmp_path))
+    monkeypatch.setattr(settings, "LLM_ENABLED", True)
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "http://ollama.test")
+    monkeypatch.setattr(settings, "OLLAMA_MODEL", "test-model")
     monkeypatch.setattr(assistant, "PdfReader", CdcPdfReader)
-    monkeypatch.setattr(assistant.httpx, "AsyncClient", unexpected_ai_call)
+    monkeypatch.setattr(assistant.httpx, "AsyncClient", lambda **_kwargs: fake_client)
 
     answer = await generate_trial_document_answer(
         "After taking the vaccination feeling dizziness",
@@ -245,25 +255,20 @@ async def test_vaccine_dizziness_uses_cdc_document_wording_without_llm_inference
     )
 
     assert answer.category == "safety_escalation"
-    assert "advises telling the vaccination provider" in answer.answer
-    assert "does not determine the cause" in answer.answer
-    assert "Separately, it says to call 911" in answer.answer
-    assert "This is a general reference, not a study protocol." in answer.answer
-    assert "verify the correct local emergency number" in answer.answer
-    assert "cdc-vaccine.pdf, page 1" in answer.answer
-    assert "common side effect" not in answer.answer.casefold()
-    assert "provider immediately" not in answer.answer.casefold()
+    assert "the reference notes that fainting can occur after vaccination" in answer.answer.casefold()
+    assert "CDC-COVID-Vaccine-Safety-Summary.pdf, page 1" in answer.answer
+    assert "Confidence:\nHigh" in answer.answer
+    assert fake_client.request_json is not None
+    assert "write a fresh, question-specific draft" in fake_client.request_json["messages"][0]["content"].casefold()
 
 
 @pytest.mark.asyncio
-async def test_vaccine_medicine_question_says_source_has_no_medicine_recommendation(
+async def test_vaccine_medicine_question_without_matching_document_text_uses_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "cdc-vaccine.pdf").write_bytes(b"test")
     document = make_document("cdc-vaccine.pdf")
-    document.original_filename = "CDC-COVID-Vaccine-Safety-Summary.pdf"
-
     class CdcPdfReader:
         is_encrypted = False
         pages = [FakeCdcVaccinePage()]
@@ -272,7 +277,7 @@ async def test_vaccine_medicine_question_says_source_has_no_medicine_recommendat
             assert strict is True
 
     def unexpected_ai_call(**_kwargs: object) -> None:
-        raise AssertionError("Do not ask the LLM to invent a medicine recommendation")
+        raise AssertionError("Do not call the LLM without relevant document text")
 
     monkeypatch.setattr(settings, "STUDY_DOCUMENT_STORAGE_PATH", str(tmp_path))
     monkeypatch.setattr(assistant, "PdfReader", CdcPdfReader)
@@ -284,22 +289,17 @@ async def test_vaccine_medicine_question_says_source_has_no_medicine_recommendat
         SessionStub([document]),  # type: ignore[arg-type]
     )
 
-    assert answer.category == "safety_escalation"
-    assert "does not recommend a medicine to treat dizziness" in answer.answer
-    assert "does not say what medicine, if any, to take" in answer.answer
-    assert "CDC-COVID-Vaccine-Safety-Summary.pdf, page 1" in answer.answer
-    assert "could not find this information" not in answer.answer.casefold()
+    assert answer.category == "coordinator_redirect"
+    assert answer.answer == NO_APPROVED_INFORMATION
 
 
 @pytest.mark.asyncio
-async def test_vaccine_depression_question_gets_scoped_document_draft(
+async def test_vaccine_depression_question_without_matching_document_text_uses_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "cdc-vaccine.pdf").write_bytes(b"test")
     document = make_document("cdc-vaccine.pdf")
-    document.original_filename = "CDC-COVID-Vaccine-Safety-Summary.pdf"
-
     class CdcPdfReader:
         is_encrypted = False
         pages = [FakeCdcVaccinePage()]
@@ -308,7 +308,7 @@ async def test_vaccine_depression_question_gets_scoped_document_draft(
             assert strict is True
 
     def unexpected_ai_call(**_kwargs: object) -> None:
-        raise AssertionError("Do not infer a vaccine-depression relationship from this reference")
+        raise AssertionError("Do not call the LLM without relevant document text")
 
     monkeypatch.setattr(settings, "STUDY_DOCUMENT_STORAGE_PATH", str(tmp_path))
     monkeypatch.setattr(assistant, "PdfReader", CdcPdfReader)
@@ -321,10 +321,7 @@ async def test_vaccine_depression_question_gets_scoped_document_draft(
     )
 
     assert answer.category == "coordinator_redirect"
-    assert "does not discuss depression" in answer.answer
-    assert "cannot answer whether there is a connection for an individual" in answer.answer
-    assert "CDC-COVID-Vaccine-Safety-Summary.pdf, page 1" in answer.answer
-    assert "could not find this information" not in answer.answer.casefold()
+    assert answer.answer == NO_APPROVED_INFORMATION
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,93 @@
+services:
+  - type: web
+    name: trialconnect-core
+    runtime: docker
+    plan: free
+    dockerfilePath: ./trialconnect-core/Dockerfile
+    dockerContext: ./trialconnect-core
+    dockerCommand: "sh -c 'alembic upgrade head && python -m app.database.seed && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}'"
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: trialconnect-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: trialconnect-redis
+          property: connectionString
+      - key: POSTGRES_SCHEMA
+        value: public
+      - key: REQUIRE_PGVECTOR
+        value: "false"
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: COORDINATOR_ADMIN_EMAIL
+        sync: false
+      - key: COORDINATOR_ADMIN_PASSWORD
+        sync: false
+      - key: DEFAULT_STUDY_ID
+        value: STUDY-001
+      - key: DEFAULT_SITE_ID
+        value: SITE-01
+      - key: STUDY_DOCUMENT_STORAGE_PATH
+        value: /tmp/study-documents
+      - key: LLM_ENABLED
+        value: "true"
+      - key: LLM_PROVIDER
+        value: ollama
+      - key: OLLAMA_BASE_URL
+        sync: false
+      - key: OLLAMA_MODEL
+        value: qwen3:4b
+      - key: CORS_ORIGINS
+        value: "https://${{trialconnect-patient.host}},https://${{trialconnect-coordinator.host}}"
+
+  - type: keyvalue
+    name: trialconnect-redis
+    plan: free
+    maxmemoryPolicy: noeviction
+
+  - type: web
+    name: trialconnect-patient
+    runtime: static
+    plan: free
+    rootDir: patient-portal
+    buildCommand: npm install && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: VITE_CORE_API_URL
+        value: "https://${{trialconnect-core.host}}/api/v1"
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+
+  - type: web
+    name: trialconnect-coordinator
+    runtime: static
+    plan: free
+    rootDir: coordinator-workbench
+    buildCommand: npm install && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: VITE_CORE_API_URL
+        value: "https://${{trialconnect-core.host}}/api/v1"
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+
+databases:
+  - name: trialconnect-db
+    databaseName: trialconnect
+    user: trialconnect_app
+    plan: free
+    postgresMajorVersion: "17"
