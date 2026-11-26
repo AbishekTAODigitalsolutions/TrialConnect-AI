@@ -45,6 +45,7 @@ class CoordinatorUnreadMessage(BaseModel):
 
 class AssistantQuestion(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
+    forwarded_message_id: UUID | None = None
 
     @field_validator("question")
     @classmethod

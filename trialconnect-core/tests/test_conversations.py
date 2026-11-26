@@ -49,6 +49,14 @@ class ScalarListResults:
         return self.values
 
 
+class EmptyDocumentResults:
+    def scalars(self) -> EmptyDocumentResults:
+        return self
+
+    def all(self) -> list[object]:
+        return []
+
+
 class ConversationSessionStub:
     def __init__(self) -> None:
         self.patient = Patient(
@@ -76,8 +84,16 @@ class ConversationSessionStub:
         )
         self.read_receipts: set[UUID] = set()
 
-    async def get(self, _model: type[Patient], patient_id: UUID) -> Patient | None:
-        return self.patient if patient_id == PATIENT_ID else None
+    async def get(
+        self,
+        model: type[Patient] | type[ConversationMessage],
+        record_id: UUID,
+    ) -> Patient | ConversationMessage | None:
+        if model is Patient:
+            return self.patient if record_id == PATIENT_ID else None
+        if model is ConversationMessage:
+            return next((message for message in self.messages if message.id == record_id), None)
+        return None
 
     async def scalars(self, query: object) -> MessageResults:
         query_text = str(query)
@@ -99,7 +115,12 @@ class ConversationSessionStub:
             filtered = [message for message in filtered if message.read_at is None]
         return MessageResults(filtered)
 
-    async def execute(self, _query: object) -> RowResults:
+    async def execute(
+        self,
+        _query: object,
+    ) -> RowResults | ScalarListResults | EmptyDocumentResults:
+        if "FROM study_documents" in str(_query):
+            return EmptyDocumentResults()
         if "INSERT INTO coordinator_message_reads" in str(_query):
             values = _query.compile().params
             message_ids = [
@@ -136,6 +157,9 @@ class ConversationSessionStub:
 
     async def refresh(self, _message: ConversationMessage) -> None:
         return None
+
+    async def delete(self, message: ConversationMessage) -> None:
+        self.messages.remove(message)
 
 
 @pytest.fixture
@@ -330,3 +354,107 @@ def test_study_faq_sends_document_answer_to_coordinator_for_review_only(
     )
     assert [message["sender"] for message in coordinator_history.json()] == ["patient", "assistant"]
     assert "dizziness may occur" in coordinator_history.json()[1]["body"]
+
+
+def test_study_faq_uses_pre_forwarded_message_without_creating_a_duplicate(
+    conversation_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def answer_from_document(
+        _question: str,
+        _patient: Patient,
+        session: ConversationSessionStub,
+    ) -> AssistantAnswer:
+        assert any(
+            message.sender == "patient" and message.body == "Can the study vaccination make me dizzy?"
+            for message in session.messages
+        )
+        return AssistantAnswer(
+            answer="The approved study material says dizziness can occur. Source: handbook.pdf, page 2.",
+            category="trial_document_answer",
+        )
+
+    monkeypatch.setattr(conversations, "generate_trial_document_answer", answer_from_document)
+    forwarded = conversation_client.post(
+        "/api/v1/messages",
+        json={"body": "Can the study vaccination make me dizzy?"},
+    ).json()
+    response = conversation_client.post(
+        "/api/v1/assistant/faq",
+        json={
+            "question": "Can the study vaccination make me dizzy?",
+            "forwarded_message_id": forwarded["id"],
+        },
+    )
+
+    assert response.status_code == 200
+    patient_history = conversation_client.get("/api/v1/messages")
+    assert [message["id"] for message in patient_history.json()] == [forwarded["id"]]
+    coordinator_history = conversation_client.get(
+        f"/api/v1/coordinator/patients/{PATIENT_ID}/messages"
+    )
+    assert [message["sender"] for message in coordinator_history.json()] == ["patient", "assistant"]
+
+
+def test_study_faq_removes_pre_forwarded_message_when_answered_directly(
+    conversation_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def direct_answer(
+        _question: str,
+        _patient: Patient,
+        _session: object,
+    ) -> AssistantAnswer:
+        return AssistantAnswer(answer="This is a direct FAQ answer.", category="privacy")
+
+    monkeypatch.setattr(conversations, "generate_trial_document_answer", direct_answer)
+    forwarded = conversation_client.post(
+        "/api/v1/messages",
+        json={"body": "What does this demonstration use?"},
+    ).json()
+    response = conversation_client.post(
+        "/api/v1/assistant/faq",
+        json={
+            "question": "What does this demonstration use?",
+            "forwarded_message_id": forwarded["id"],
+        },
+    )
+
+    assert response.status_code == 200
+    assert conversation_client.get("/api/v1/messages").json() == []
+    assert conversation_client.get("/api/v1/coordinator/messages/unread").json() == []
+
+
+def test_study_faq_saves_supported_document_answer_as_coordinator_draft(
+    conversation_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def answer_from_document(
+        _question: str,
+        _patient: Patient,
+        _session: object,
+    ) -> AssistantAnswer:
+        return AssistantAnswer(
+            answer="The approved study material says dizziness can occur. Source: handbook.pdf, page 2.",
+            category="trial_document_answer",
+        )
+
+    monkeypatch.setattr(conversations, "generate_trial_document_answer", answer_from_document)
+    response = conversation_client.post(
+        "/api/v1/assistant/faq",
+        json={"question": "Can the study vaccination make me dizzy?"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["category"] == "coordinator_redirect"
+    assert "not been sent to you" in response.json()["answer"]
+    assert "dizziness can occur" not in response.json()["answer"]
+
+    patient_history = conversation_client.get("/api/v1/messages")
+    assert [message["sender"] for message in patient_history.json()] == ["patient"]
+
+    coordinator_history = conversation_client.get(
+        f"/api/v1/coordinator/patients/{PATIENT_ID}/messages"
+    )
+    assert [message["sender"] for message in coordinator_history.json()] == ["patient", "assistant"]
+    assert "dizziness can occur" in coordinator_history.json()[1]["body"]

@@ -242,11 +242,51 @@ async def ask_study_faq(
     patient: Patient = Depends(require_patient),
     session: AsyncSession = Depends(get_db),
 ) -> AssistantAnswer:
+    forwarded_message = None
+    if request.forwarded_message_id is not None:
+        forwarded_message = await session.get(
+            ConversationMessage,
+            request.forwarded_message_id,
+        )
+        if (
+            forwarded_message is None
+            or forwarded_message.patient_id != patient.id
+            or forwarded_message.sender != "patient"
+            or forwarded_message.body != request.question
+        ):
+            raise HTTPException(status_code=404, detail="Forwarded patient message not found.")
+
     try:
         answer = await generate_trial_document_answer(request.question, patient, session)
     except AssistantConfigurationError as exc:
+        if forwarded_message is not None:
+            audit_logger.warning(
+                "study_faq_draft_unavailable",
+                patient_id=str(patient.id),
+                error_type=type(exc).__name__,
+            )
+            return AssistantAnswer(
+                answer=(
+                    "Your question has been sent to your study coordinator for review. "
+                    "The assistant could not prepare a suggested reply."
+                ),
+                category="coordinator_redirect",
+            )
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except AssistantProviderError as exc:
+        if forwarded_message is not None:
+            audit_logger.warning(
+                "study_faq_draft_unavailable",
+                patient_id=str(patient.id),
+                error_type=type(exc).__name__,
+            )
+            return AssistantAnswer(
+                answer=(
+                    "Your question has been sent to your study coordinator for review. "
+                    "The assistant could not prepare a suggested reply."
+                ),
+                category="coordinator_redirect",
+            )
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     handoff_categories = {
@@ -254,24 +294,26 @@ async def ask_study_faq(
         "coordinator_redirect",
         "medical_redirect",
         "safety_escalation",
+        "trial_document_answer",
     }
     if answer.category in handoff_categories:
         handoff_time = datetime.now(UTC)
-        session.add_all(
-            [
+        if forwarded_message is None:
+            session.add(
                 ConversationMessage(
                     patient_id=patient.id,
                     sender="patient",
                     body=request.question,
                     created_at=handoff_time,
-                ),
-                ConversationMessage(
-                    patient_id=patient.id,
-                    sender="assistant",
-                    body=answer.answer,
-                    created_at=handoff_time + timedelta(microseconds=1),
-                ),
-            ]
+                )
+            )
+        session.add(
+            ConversationMessage(
+                patient_id=patient.id,
+                sender="assistant",
+                body=answer.answer,
+                created_at=handoff_time + timedelta(microseconds=1),
+            )
         )
         try:
             await session.commit()
@@ -286,6 +328,9 @@ async def ask_study_faq(
                 status_code=500,
                 detail="Could not forward the question and suggested reply to your study coordinator.",
             ) from exc
+    elif forwarded_message is not None:
+        await session.delete(forwarded_message)
+        await session.commit()
 
     audit_logger.info(
         "study_faq_answered",

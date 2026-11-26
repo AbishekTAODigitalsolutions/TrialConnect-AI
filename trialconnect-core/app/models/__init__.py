@@ -9,6 +9,7 @@ from app.models.appointment import Appointment, AppointmentEmailDelivery, Patien
 from app.models.participant import Patient, Participant
 from app.models.study_document import StudyDocument
 from app.models.study import Study
+from app.models.study_document_patient import StudyDocumentPatient
 
 __all__ = [
     "Appointment",
@@ -24,4 +25,5 @@ __all__ = [
     "Participant",
     "StudyDocument",
     "Study",
+    "StudyDocumentPatient",
 ]

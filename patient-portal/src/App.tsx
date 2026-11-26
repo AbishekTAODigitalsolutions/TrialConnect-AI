@@ -60,7 +60,13 @@ const FAQ_STARTER_QUESTIONS = [
   'How can I contact my study coordinator?',
   'What is a migraine?',
 ];
-const COORDINATOR_HANDOFF_CATEGORIES = ['appointments', 'coordinator_redirect', 'medical_redirect'];
+const COORDINATOR_HANDOFF_CATEGORIES = [
+  'appointments',
+  'coordinator_redirect',
+  'medical_redirect',
+  'safety_escalation',
+  'trial_document_answer',
+];
 
 function responseMessage(data: { detail?: string | Array<{ msg?: string }> }, fallback: string): string {
   if (typeof data.detail === 'string') return data.detail;
@@ -393,7 +399,14 @@ export default function App() {
     setChatNotice('');
     setError('');
 
-    const forwardToCoordinator = async (reason?: string): Promise<void> => {
+    let forwardedMessage: PatientMessage | null = null;
+    const forwardToCoordinator = async (reason?: string): Promise<PatientMessage | null> => {
+      if (forwardedMessage) {
+        if (reason) {
+          setChatNotice('Your question has been sent to your study coordinator. The assistant could not prepare a suggested reply.');
+        }
+        return forwardedMessage;
+      }
       const response = await fetch(`${CORE_API_URL}/messages`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -401,27 +414,32 @@ export default function App() {
       });
       if (response.status === 401) {
         handleUnauthorized();
-        return;
+        return null;
       }
       const data = await response.json();
       if (!response.ok) throw new Error(responseMessage(data, 'Could not forward your question to the coordinator.'));
-      setMessages((current) => [...current, data as PatientMessage]);
-      setChatNotice(
-        reason === 'safety_escalation'
-          ? 'Your question and the study-document guidance have also been sent to your study coordinator.'
-          : reason
-          ? `The assistant is unavailable, so your question was sent to your study coordinator.`
-          : `The assistant could not answer that. Your question was sent to your study coordinator.`,
-      );
+      const savedMessage = data as PatientMessage;
+      forwardedMessage = savedMessage;
+      setMessages((current) => [...current, savedMessage]);
+      if (reason) {
+        setChatNotice(
+          reason === 'safety_escalation'
+            ? 'Your question and the study-document guidance have also been sent to your study coordinator.'
+            : 'Your question has been sent to your study coordinator. The assistant could not prepare a suggested reply.',
+        );
+      }
+      return savedMessage;
     };
 
     try {
+      forwardedMessage = await forwardToCoordinator();
+      if (!forwardedMessage) return;
       let answer: AssistantAnswer | null = null;
       try {
         const assistantResponse = await fetch(`${CORE_API_URL}/assistant/faq`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question }),
+          body: JSON.stringify({ question, forwarded_message_id: forwardedMessage.id }),
         });
         if (assistantResponse.status === 401) {
           handleUnauthorized();
@@ -440,6 +458,7 @@ export default function App() {
         return;
       }
 
+      setMessages((current) => current.filter((message) => message.id !== forwardedMessage?.id));
       if (COORDINATOR_HANDOFF_CATEGORIES.includes(answer.category)) {
         setFaqConversation((current) => [
           ...current,

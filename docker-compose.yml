@@ -57,8 +57,6 @@ services:
     build:
       context: ./patient-portal
     container_name: patient-portal
-    env_file:
-      - .env
     environment:
       VITE_CORE_API_URL: http://localhost:8000/api/v1
       VITE_CORE_WS_URL: ws://localhost:8000/ws/v1
@@ -72,8 +70,6 @@ services:
     build:
       context: ./coordinator-workbench
     container_name: coordinator-workbench
-    env_file:
-      - .env
     environment:
       VITE_CORE_API_URL: http://localhost:8000/api/v1
       VITE_CORE_WS_URL: ws://localhost:8000/ws/v1
@@ -89,6 +85,8 @@ services:
     container_name: trialconnect-worker
     env_file:
       - .env
+    environment:
+      TAVILY_API_KEY: ""
     depends_on:
       task-broker:
         condition: service_healthy

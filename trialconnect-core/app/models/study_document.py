@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, ForeignKey, Index, Integer, String, func
+from sqlalchemy import Date, DateTime, ForeignKey, Index, Integer, String, false, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -22,6 +22,11 @@ class StudyDocument(Base):
     document_type: Mapped[str] = mapped_column(String(64), nullable=False)
     version: Mapped[str] = mapped_column(String(64), nullable=False)
     document_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending_review")
+    patient_specific: Mapped[bool] = mapped_column(
+        default=False,
+        server_default=false(),
+        nullable=False,
+    )
     effective_from: Mapped[date | None] = mapped_column(Date, nullable=True)
     effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)

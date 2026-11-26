@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 const CORE_API_URL = import.meta.env.VITE_CORE_API_URL ?? 'http://localhost:8000/api/v1';
 
@@ -33,7 +33,7 @@ type CoordinatorUnreadMessage = {
   created_at: string;
 };
 
-type WorkbenchSection = 'patients' | 'studies' | 'study-documents' | 'notifications' | 'settings' | 'activity' | 'about';
+type WorkbenchSection = 'patients' | 'studies' | 'study-documents' | 'coordinator-assistant' | 'notifications' | 'settings' | 'activity' | 'about';
 const TOAST_PREFERENCE_KEY = 'clinical-connect-coordinator-toast-enabled';
 const STAFF_TOKEN_KEY = 'clinical-connect-staff-token';
 
@@ -101,6 +101,7 @@ type StudyDocument = {
   document_type: string;
   version: string;
   document_status: string;
+  patient_specific: boolean;
   approved_at: string | null;
   effective_from: string | null;
   effective_to: string | null;
@@ -109,6 +110,11 @@ type StudyDocument = {
   created_at: string;
 };
 
+type DocumentPatient = Pick<
+  Patient,
+  'id' | 'external_id' | 'given_name' | 'family_name' | 'study_id' | 'protocol_id' | 'drug_id' | 'site_id' | 'study_arm'
+>;
+
 type Study = {
   study_id: string;
   name: string;
@@ -116,6 +122,30 @@ type Study = {
   description: string | null;
   created_at: string;
   updated_at: string;
+};
+
+type CoordinatorAssistantDocumentSource = {
+  title: string;
+  document_type: string;
+  version: string;
+  drug_id: string;
+  page: number;
+};
+
+type CoordinatorAssistantWebSource = {
+  title: string;
+  url: string;
+  published_date: string | null;
+};
+
+type CoordinatorAssistantTurn = {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  document_sources: CoordinatorAssistantDocumentSource[];
+  web_sources: CoordinatorAssistantWebSource[];
+  web_search_performed: boolean;
+  web_search_notice: string | null;
 };
 
 const STUDY_DOCUMENT_TYPES = [
@@ -170,6 +200,7 @@ export default function App() {
   });
   const [savingPatientContext, setSavingPatientContext] = useState(false);
   const [conversation, setConversation] = useState<ConversationMessage[]>([]);
+  const conversationScrollRef = useRef<HTMLDivElement>(null);
   const [unreadMessages, setUnreadMessages] = useState<CoordinatorUnreadMessage[]>([]);
   const [notificationToast, setNotificationToast] = useState<CoordinatorUnreadMessage | null>(null);
   const seenUnreadMessageIds = useRef(new Set<string>());
@@ -185,9 +216,20 @@ export default function App() {
   const [studyDocuments, setStudyDocuments] = useState<StudyDocument[]>([]);
   const [studyDocumentsLoading, setStudyDocumentsLoading] = useState(false);
   const [studyDocumentUploading, setStudyDocumentUploading] = useState(false);
+  const [documentPatientTarget, setDocumentPatientTarget] = useState<StudyDocument | null>(null);
+  const [documentPatients, setDocumentPatients] = useState<DocumentPatient[]>([]);
+  const [documentPatientIds, setDocumentPatientIds] = useState<string[]>([]);
+  const [documentPatientsLoading, setDocumentPatientsLoading] = useState(false);
+  const [documentPatientsSaving, setDocumentPatientsSaving] = useState(false);
   const [studyDocumentNotice, setStudyDocumentNotice] = useState('');
   const [studies, setStudies] = useState<Study[]>([]);
   const [studiesLoading, setStudiesLoading] = useState(false);
+  const [assistantStudyId, setAssistantStudyId] = useState('');
+  const [assistantDrugId, setAssistantDrugId] = useState('');
+  const [assistantQuestion, setAssistantQuestion] = useState('');
+  const [assistantTurns, setAssistantTurns] = useState<CoordinatorAssistantTurn[]>([]);
+  const [assistantLoading, setAssistantLoading] = useState(false);
+  const [assistantError, setAssistantError] = useState('');
   const [studySaving, setStudySaving] = useState(false);
   const [studyManageTarget, setStudyManageTarget] = useState<Study | null>(null);
   const [studyNotice, setStudyNotice] = useState('');
@@ -199,6 +241,14 @@ export default function App() {
     study_arm: '',
     site_id: '',
   });
+
+  useLayoutEffect(() => {
+    if (!selectedPatient) return;
+    const conversationElement = conversationScrollRef.current;
+    if (conversationElement) {
+      conversationElement.scrollTop = conversationElement.scrollHeight;
+    }
+  }, [selectedPatient?.id, conversation]);
 
   const authorizedFetch = useCallback((url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
@@ -319,6 +369,9 @@ export default function App() {
     setTeam([]);
     setAccessRequests([]);
     setActivity([]);
+    setAssistantTurns([]);
+    setAssistantQuestion('');
+    setAssistantError('');
     setSection('patients');
   };
 
@@ -365,6 +418,56 @@ export default function App() {
       setStudiesLoading(false);
     }
   }, [authorizedFetch]);
+
+  const askCoordinatorAssistant = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const question = assistantQuestion.trim();
+    if (!question || !assistantStudyId || assistantLoading) return;
+    setAssistantLoading(true);
+    setAssistantError('');
+    setAssistantQuestion('');
+    const userTurn: CoordinatorAssistantTurn = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: question,
+      document_sources: [],
+      web_sources: [],
+      web_search_performed: false,
+      web_search_notice: null,
+    };
+    const history = assistantTurns.slice(-8).map(({ role, content }) => ({ role, content }));
+    setAssistantTurns((current) => [...current, userTurn]);
+    try {
+      const response = await authorizedFetch(`${CORE_API_URL}/coordinator/assistant/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          study_id: assistantStudyId,
+          drug_id: assistantDrugId || null,
+          question,
+          history,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? 'Could not get coordinator support.');
+      const replyTurn: CoordinatorAssistantTurn = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: data.answer,
+        document_sources: data.document_sources,
+        web_sources: data.web_sources,
+        web_search_performed: data.web_search_performed,
+        web_search_notice: data.web_search_notice,
+      };
+      setAssistantTurns((current) => [...current, replyTurn]);
+    } catch (askError) {
+      setAssistantQuestion(question);
+      setAssistantTurns((current) => current.filter((turn) => turn.id !== userTurn.id));
+      setAssistantError(askError instanceof Error ? askError.message : 'Could not get coordinator support.');
+    } finally {
+      setAssistantLoading(false);
+    }
+  };
 
   const createStudy = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -527,7 +630,9 @@ export default function App() {
   }, [loadWorkbench]);
 
   useEffect(() => {
-    if (staff && section === 'study-documents') void loadStudyDocuments();
+    if (staff && (section === 'study-documents' || section === 'coordinator-assistant')) {
+      void loadStudyDocuments();
+    }
   }, [loadStudyDocuments, section, staff]);
 
   useEffect(() => {
@@ -554,6 +659,42 @@ export default function App() {
       ].some((value) => value.toLowerCase().includes(term))),
     );
   }, [patients, search, selectedStudyId]);
+
+  const documentAssignablePatients = useMemo((): DocumentPatient[] => {
+    if (!documentPatientTarget) return [];
+    const compatiblePatients = patients
+      .filter((patient) => (
+        patient.study_id === documentPatientTarget.study_id
+        && (
+          patient.drug_id === documentPatientTarget.drug_id
+          || (
+            patient.drug_id === null
+            && documentPatientTarget.protocol_id === 'CDC-GENERAL-REFERENCE'
+          )
+        )
+        && (
+          !documentPatientTarget.protocol_id
+          || documentPatientTarget.protocol_id === 'CDC-GENERAL-REFERENCE'
+          || patient.protocol_id === documentPatientTarget.protocol_id
+        )
+        && (!documentPatientTarget.site_id || patient.site_id === documentPatientTarget.site_id)
+        && (!documentPatientTarget.study_arm || patient.study_arm === documentPatientTarget.study_arm)
+      ))
+      .map((patient): DocumentPatient => ({
+        id: patient.id,
+        external_id: patient.external_id,
+        given_name: patient.given_name,
+        family_name: patient.family_name,
+        study_id: patient.study_id,
+        protocol_id: patient.protocol_id,
+        drug_id: patient.drug_id,
+        site_id: patient.site_id,
+        study_arm: patient.study_arm,
+      }));
+    return [...new Map(
+      [...compatiblePatients, ...documentPatients].map((patient) => [patient.id, patient] as const),
+    ).values()];
+  }, [documentPatientTarget, documentPatients, patients]);
 
   const togglePatient = async (patient: Patient) => {
     setUpdatingId(patient.id);
@@ -642,6 +783,90 @@ export default function App() {
     }
   };
 
+  const openDocumentPatients = async (document: StudyDocument) => {
+    setError('');
+    setStudyDocumentNotice('');
+    setDocumentPatientTarget(document);
+    setDocumentPatients([]);
+    setDocumentPatientIds([]);
+    setDocumentPatientsLoading(true);
+    try {
+      const response = await authorizedFetch(
+        `${CORE_API_URL}/coordinator/study-documents/${document.id}/patients`,
+      );
+      const assignedPatients = await response.json();
+      if (!response.ok) throw new Error(assignedPatients.detail ?? 'Could not load patient assignments.');
+      const assigned = assignedPatients as DocumentPatient[];
+      setDocumentPatients(assigned);
+      setDocumentPatientIds(assigned.map((patient) => patient.id));
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Could not load patient assignments.');
+    } finally {
+      setDocumentPatientsLoading(false);
+    }
+  };
+
+  const saveDocumentPatients = async () => {
+    if (!documentPatientTarget || documentPatientIds.length === 0) return;
+    setError('');
+    setStudyDocumentNotice('');
+    setDocumentPatientsSaving(true);
+    try {
+      const response = await authorizedFetch(
+        `${CORE_API_URL}/coordinator/study-documents/${documentPatientTarget.id}/patients`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ patient_ids: documentPatientIds }),
+        },
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? 'Could not save patient assignments.');
+      const assigned = data as DocumentPatient[];
+      setDocumentPatients(assigned);
+      setStudyDocuments((current) => current.map((document) => (
+        document.id === documentPatientTarget.id
+          ? { ...document, patient_specific: true }
+          : document
+      )));
+      setDocumentPatientTarget((current) => current ? { ...current, patient_specific: true } : current);
+      setStudyDocumentNotice(
+        `${documentPatientTarget.original_filename} is restricted to ${assigned.length} selected patient${assigned.length === 1 ? '' : 's'}.`,
+      );
+      setDocumentPatientTarget(null);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Could not save patient assignments.');
+    } finally {
+      setDocumentPatientsSaving(false);
+    }
+  };
+
+  const makeDocumentStudyWide = async () => {
+    if (!documentPatientTarget) return;
+    setError('');
+    setStudyDocumentNotice('');
+    setDocumentPatientsSaving(true);
+    try {
+      const response = await authorizedFetch(
+        `${CORE_API_URL}/coordinator/study-documents/${documentPatientTarget.id}/study-wide`,
+        { method: 'POST' },
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? 'Could not update document availability.');
+      setStudyDocuments((current) => current.map((document) => (
+        document.id === documentPatientTarget.id
+          ? { ...document, patient_specific: false }
+          : document
+      )));
+      setStudyDocumentNotice(`${documentPatientTarget.original_filename} is available to all matching patients in its study.`);
+      setDocumentPatientTarget(null);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Could not update document availability.');
+    } finally {
+      setDocumentPatientsSaving(false);
+    }
+  };
+
   const openConversation = async (patient: Patient) => {
     setSelectedPatient(patient);
     setConversation([]);
@@ -690,6 +915,19 @@ export default function App() {
       if (initializedUnreadMessages.current) {
         const newMessage = unread.find((message) => !seenUnreadMessageIds.current.has(message.id));
         if (newMessage && toastEnabled) setNotificationToast(newMessage);
+        const newSelectedPatientMessage = unread.find(
+          (message) => message.patient_id === selectedPatient?.id && !seenUnreadMessageIds.current.has(message.id),
+        );
+        if (newSelectedPatientMessage && selectedPatient) {
+          const conversationResponse = await authorizedFetch(
+            `${CORE_API_URL}/coordinator/patients/${selectedPatient.id}/messages`,
+          );
+          const conversationData = await conversationResponse.json();
+          if (!conversationResponse.ok) {
+            throw new Error(conversationData.detail ?? 'Could not refresh the open conversation.');
+          }
+          setConversation(conversationData);
+        }
       }
       unread.forEach((message) => seenUnreadMessageIds.current.add(message.id));
       initializedUnreadMessages.current = true;
@@ -697,7 +935,7 @@ export default function App() {
     } catch (notificationError) {
       setError(notificationError instanceof Error ? notificationError.message : 'Could not check for new messages.');
     }
-  }, [authorizedFetch, staff, toastEnabled]);
+  }, [authorizedFetch, selectedPatient, staff, toastEnabled]);
 
   useEffect(() => {
     locallyReadMessageIds.current.clear();
@@ -710,7 +948,7 @@ export default function App() {
   useEffect(() => {
     if (!staff) return;
     void loadUnreadMessages();
-    const intervalId = window.setInterval(() => void loadUnreadMessages(), 15_000);
+    const intervalId = window.setInterval(() => void loadUnreadMessages(), 2_000);
     const refreshWhenVisible = () => {
       if (document.visibilityState === 'visible') void loadUnreadMessages();
     };
@@ -979,6 +1217,7 @@ export default function App() {
                 ['patients', 'Patients'],
                 ['studies', 'Studies'],
                 ['study-documents', 'Study documents'],
+                ['coordinator-assistant', 'Coordinator AI'],
                 ['notifications', 'Notifications'],
                 ['settings', 'Settings'],
                 ...(staff.role === 'admin' ? [['activity', 'Staff activity'] as const] : []),
@@ -1224,6 +1463,151 @@ export default function App() {
             </div>
           </section>
         )}
+        {section === 'coordinator-assistant' && (
+          <section className="mt-5" aria-label="Coordinator AI chat">
+            <h1 className="text-3xl font-bold">Coordinator AI support</h1>
+            <p className="mt-1 text-sm text-slate-400">
+              Ask about study procedures or evidence. The assistant checks approved documents for the selected study and searches trusted public medical and research sources.
+            </p>
+            <div className="mt-4 rounded-lg border border-amber-700/70 bg-amber-950/40 p-3 text-sm text-amber-100">
+              Internal coordinator support only—not patient-specific medical advice or an emergency channel. The protocol and current approved study documents govern trial conduct; public sources cannot override them. Do not enter patient names, IDs, or other identifying health information: your question is sent to Tavily for public web search.
+            </div>
+            <div className="mt-4 grid gap-4 rounded-xl border border-slate-700 bg-slate-900 p-4 sm:grid-cols-2">
+              <label className="block text-sm font-medium text-slate-300">
+                Study / trial *
+                <select
+                  className="mt-1 w-full rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-white"
+                  onChange={(event) => {
+                    setAssistantStudyId(event.target.value);
+                    setAssistantDrugId('');
+                    setAssistantTurns([]);
+                    setAssistantError('');
+                  }}
+                  value={assistantStudyId}
+                >
+                  <option value="">Select a study</option>
+                  {studies.map((study) => (
+                    <option key={study.study_id} value={study.study_id}>
+                      {study.name} ({study.study_id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-sm font-medium text-slate-300">
+                Drug scope
+                <select
+                  className="mt-1 w-full rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-white"
+                  disabled={!assistantStudyId}
+                  onChange={(event) => {
+                    setAssistantDrugId(event.target.value);
+                    setAssistantTurns([]);
+                    setAssistantError('');
+                  }}
+                  value={assistantDrugId}
+                >
+                  <option value="">All approved drugs in this study</option>
+                  {[...new Set(
+                    studyDocuments
+                      .filter((document) => (
+                        document.study_id === assistantStudyId
+                        && document.document_status === 'approved'
+                        && !document.patient_specific
+                      ))
+                      .map((document) => document.drug_id),
+                  )].sort().map((drugId) => <option key={drugId} value={drugId}>{drugId}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="mt-4 flex min-h-72 flex-col gap-4 rounded-xl border border-slate-700 bg-slate-950 p-4">
+              {assistantTurns.length === 0 && (
+                <p className="m-auto max-w-lg text-center text-sm text-slate-400">
+                  Select a study and ask a question. Example: “What does the approved protocol say about reporting a missed visit, and what do current regulator sources recommend?”
+                </p>
+              )}
+              {assistantTurns.map((turn) => (
+                <article
+                  className={`max-w-3xl rounded-xl p-4 ${
+                    turn.role === 'user' ? 'self-end bg-cyan-950 text-cyan-50' : 'self-start bg-slate-800 text-slate-100'
+                  }`}
+                  key={turn.id}
+                >
+                  <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-cyan-300">
+                    {turn.role === 'user' ? 'You' : 'Coordinator AI · internal support'}
+                  </p>
+                  <p className="whitespace-pre-wrap text-sm leading-6">{turn.content}</p>
+                  {turn.role === 'assistant' && turn.document_sources.length > 0 && (
+                    <div className="mt-4 border-t border-slate-600 pt-3">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-slate-300">Approved study documents</p>
+                      <ul className="mt-2 space-y-1 text-xs text-slate-300">
+                        {turn.document_sources.map((source, index) => (
+                          <li key={`${source.title}-${source.page}-${index}`}>
+                            {source.title} · {source.document_type.replaceAll('_', ' ')} · version {source.version} · {source.drug_id} · page {source.page}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {turn.role === 'assistant' && turn.web_sources.length > 0 && (
+                    <div className="mt-4 border-t border-slate-600 pt-3">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-slate-300">Public web sources · verify before relying</p>
+                      <ul className="mt-2 space-y-1 text-xs">
+                        {turn.web_sources.map((source, index) => (
+                          <li key={`${source.url}-${index}`}>
+                            <a className="text-cyan-300 underline hover:text-cyan-200" href={source.url} rel="noreferrer" target="_blank">
+                              {source.title}
+                            </a>
+                            {source.published_date && <span className="ml-1 text-slate-400">({source.published_date})</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {turn.role === 'assistant' && turn.document_sources.length === 0 && (
+                    <p className="mt-3 text-xs text-amber-200">No directly relevant approved study-document pages were found for this question.</p>
+                  )}
+                  {turn.role === 'assistant' && turn.web_search_notice && (
+                    <p className="mt-3 rounded-lg border border-amber-700 bg-amber-950/50 p-3 text-xs text-amber-100" role="status">
+                      {turn.web_search_notice}
+                    </p>
+                  )}
+                </article>
+              ))}
+              {assistantLoading && (
+                <p className="self-start rounded-lg bg-slate-800 px-4 py-3 text-sm text-slate-300" role="status">
+                  Reviewing approved documents and available trusted sources…
+                </p>
+              )}
+              <div aria-live="polite" className="sr-only">{assistantError}</div>
+            </div>
+            {assistantError && (
+              <p className="mt-3 rounded-lg border border-rose-800 bg-rose-950/50 p-3 text-sm text-rose-200" role="alert">
+                {assistantError}
+              </p>
+            )}
+            <form className="mt-3 flex flex-col gap-3 sm:flex-row" onSubmit={askCoordinatorAssistant}>
+              <label className="sr-only" htmlFor="coordinator-assistant-question">Ask Coordinator AI</label>
+              <textarea
+                className="min-h-20 flex-1 rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-sm text-white placeholder:text-slate-500"
+                disabled={!assistantStudyId || assistantLoading}
+                id="coordinator-assistant-question"
+                maxLength={2000}
+                onChange={(event) => setAssistantQuestion(event.target.value)}
+                placeholder="Ask a study-support question (do not include patient identifiers)…"
+                value={assistantQuestion}
+              />
+              <button
+                className="rounded-lg bg-cyan-700 px-5 py-3 text-sm font-semibold text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!assistantStudyId || !assistantQuestion.trim() || assistantLoading}
+                type="submit"
+              >
+                {assistantLoading ? 'Checking…' : 'Ask'}
+              </button>
+            </form>
+            <p className="mt-2 text-xs text-slate-500">
+              Web search is limited to clinicaltrials.gov, FDA, NIH / PubMed, CDC, EMA, and WHO. Public search results are supplemental and may be incomplete or out of date.
+            </p>
+          </section>
+        )}
         {section === 'notifications' && (
           <section className="mt-5" aria-label="Notifications">
             <div className="flex items-center justify-between gap-3">
@@ -1264,7 +1648,7 @@ export default function App() {
         {section === 'study-documents' && (
           <section className="mt-5" aria-label="Study documents">
             <h1 className="text-3xl font-bold">Study documents</h1>
-            <p className="mt-1 text-sm text-slate-400">Upload PDFs and map each file to its study/trial, protocol, and drug.</p>
+            <p className="mt-1 text-sm text-slate-400">Upload PDFs, map each file to its study/trial, protocol, and drug, then optionally restrict it to selected patients.</p>
             <form className="mt-5 rounded-xl border border-slate-700 bg-slate-900 p-4 sm:p-6" onSubmit={uploadStudyDocument}>
               <h2 className="text-lg font-semibold">Add a document</h2>
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
@@ -1364,6 +1748,16 @@ export default function App() {
                           <button className="text-sm font-semibold text-cyan-300 underline hover:text-cyan-100" onClick={() => void downloadStudyDocument(document)} type="button">
                             {document.original_filename}
                           </button>
+                          <span className="mt-1 block text-xs text-slate-400">
+                            {document.patient_specific ? 'Patient-specific access' : 'Available study-wide'}
+                          </span>
+                          <button
+                            className="mt-2 block rounded-md border border-cyan-700 px-2 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-950"
+                            onClick={() => void openDocumentPatients(document)}
+                            type="button"
+                          >
+                            Map patients
+                          </button>
                           {document.document_status === 'pending_review' && (
                             <button
                               className="mt-2 block rounded-md border border-emerald-700 px-2 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-950"
@@ -1380,11 +1774,11 @@ export default function App() {
                 </table>
               </div>
               <p className="mt-3 text-xs leading-5 text-slate-500">
-                Upload metadata records the study/trial, drug, document type, version, effective dates, and optional protocol/site/study arm so staff can confirm the intended scope.
+                Upload metadata records the study/trial, drug, document type, version, effective dates, and optional protocol/site/study arm. Documents remain study-wide until you restrict them to selected patients.
               </p>
             </div>
             <p className="mt-5 rounded-lg border border-amber-800 bg-amber-950 p-4 text-sm leading-6 text-amber-100">
-              Only approved PDFs with a matching patient trial, protocol, assigned drug, site, study arm, and current effective dates can support an assistant answer. Pending documents are never used. Please confirm each patient’s assignments and review every PDF before approving it.
+              Only approved PDFs with a matching patient trial, protocol, assigned drug, site, study arm, and current effective dates can support an assistant answer. Patient-specific documents are available only to the patients explicitly mapped below that document. Pending documents are never used. Please confirm each patient’s assignments and review every PDF before approving it.
             </p>
           </section>
         )}
@@ -1751,7 +2145,7 @@ export default function App() {
                 Close
               </button>
             </div>
-            <div className="mt-4 max-h-72 space-y-3 overflow-y-auto rounded-lg bg-slate-800 p-3" aria-live="polite">
+            <div ref={conversationScrollRef} className="mt-4 max-h-72 space-y-3 overflow-y-auto rounded-lg bg-slate-800 p-3" aria-live="polite">
               {conversation.length === 0 ? (
                 <p className="text-sm text-slate-400">No messages yet.</p>
               ) : conversation.map((message) => (
@@ -1760,7 +2154,7 @@ export default function App() {
                     {message.sender === 'coordinator'
                       ? 'Coordinator'
                       : message.sender === 'assistant'
-                      ? 'AI-generated draft · coordinator review required'
+                      ? 'Study-material draft · coordinator review required'
                       : 'Patient'}
                   </p>
                   <p className="whitespace-pre-wrap break-words text-sm">{message.body}</p>
@@ -1853,6 +2247,104 @@ export default function App() {
               ))}
               {appointments.length === 0 && <li className="py-3 text-sm text-slate-400">No upcoming appointments.</li>}
             </ul>
+            </section>
+          </div>
+        )}
+        {documentPatientTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="presentation">
+            <section
+              aria-labelledby="document-patient-title"
+              aria-modal="true"
+              className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl"
+              role="dialog"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-xl font-bold" id="document-patient-title">Map document to patients</h2>
+                  <p className="mt-1 text-sm text-slate-400">{documentPatientTarget.original_filename}</p>
+                  <p className="mt-2 text-sm text-slate-300">
+                    {documentPatientTarget.patient_specific
+                      ? 'This document is restricted to its selected patients.'
+                      : 'This document is currently available to all patients matching its study and drug.'}
+                  </p>
+                </div>
+                <button
+                  aria-label="Close patient mapping"
+                  className="rounded-md border border-slate-600 px-3 py-1 text-sm hover:bg-slate-800"
+                  onClick={() => setDocumentPatientTarget(null)}
+                  type="button"
+                >
+                  Close
+                </button>
+              </div>
+              {error && <p className="mt-4 rounded-lg bg-red-950 p-3 text-sm text-red-200" role="alert">{error}</p>}
+              {documentPatientsLoading ? (
+                <p className="mt-5 text-sm text-slate-400">Loading current assignments...</p>
+              ) : (
+                <>
+                  <p className="mt-4 text-sm text-slate-400">
+                    Select one or more patients whose study and document scope match. General-reference documents can also be mapped to patients without an assigned drug. Saving restricts access to the selected patients.
+                  </p>
+                  <ul className="mt-3 max-h-80 divide-y divide-slate-700 overflow-y-auto rounded-lg border border-slate-700">
+                    {documentAssignablePatients.map((patient) => (
+                      <li className="p-3" key={patient.id}>
+                        <label className="flex items-start gap-3">
+                          <input
+                            checked={documentPatientIds.includes(patient.id)}
+                            className="mt-1 h-4 w-4 accent-cyan-600"
+                            onChange={(event) => setDocumentPatientIds((current) => (
+                              event.target.checked
+                                ? [...current, patient.id]
+                                : current.filter((id) => id !== patient.id)
+                            ))}
+                            type="checkbox"
+                          />
+                          <span>
+                            <span className="block font-medium">{patient.given_name} {patient.family_name} <span className="text-xs text-slate-400">({patient.external_id})</span></span>
+                            <span className="mt-1 block text-xs text-slate-400">
+                              {patient.study_id} · {patient.drug_id ?? 'No drug'} · {patient.site_id}
+                            </span>
+                          </span>
+                        </label>
+                      </li>
+                    ))}
+                    {documentAssignablePatients.length === 0 && (
+                      <li className="p-4 text-sm text-slate-400">No patients currently match this document’s study and context.</li>
+                    )}
+                  </ul>
+                  <p className="mt-2 text-xs text-slate-500">
+                    {documentPatientIds.length} patient{documentPatientIds.length === 1 ? '' : 's'} selected.
+                    {documentPatients.length > 0 && ` Currently mapped: ${documentPatients.map((patient) => `${patient.given_name} ${patient.family_name}`).join(', ')}.`}
+                  </p>
+                </>
+              )}
+              <div className="mt-5 flex flex-wrap justify-end gap-2">
+                {documentPatientTarget.patient_specific && (
+                  <button
+                    className="mr-auto rounded-lg border border-amber-700 px-4 py-2 text-sm font-semibold text-amber-200 hover:bg-amber-950 disabled:opacity-60"
+                    disabled={documentPatientsSaving || documentPatientsLoading}
+                    onClick={() => void makeDocumentStudyWide()}
+                    type="button"
+                  >
+                    Make study-wide
+                  </button>
+                )}
+                <button
+                  className="rounded-lg border border-slate-600 px-4 py-2 text-sm font-semibold hover:bg-slate-800"
+                  onClick={() => setDocumentPatientTarget(null)}
+                  type="button"
+                >
+                  Cancel
+                </button>
+                <button
+                  className="rounded-lg bg-cyan-700 px-4 py-2 text-sm font-semibold text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={documentPatientsSaving || documentPatientsLoading || documentPatientIds.length === 0}
+                  onClick={() => void saveDocumentPatients()}
+                  type="button"
+                >
+                  {documentPatientsSaving ? 'Saving...' : 'Restrict to selected patients'}
+                </button>
+              </div>
             </section>
           </div>
         )}

@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.patient_auth import router as patient_auth_router
 from app.api.coordinator_auth import router as coordinator_auth_router
+from app.api.coordinator_assistant import router as coordinator_assistant_router
 from app.api.appointments import (
     coordinator_router as coordinator_appointments_router,
     patient_router as patient_appointments_router,
@@ -56,6 +57,7 @@ audit_service = AuditService()
 logger = structlog.get_logger("api")
 app.include_router(patient_auth_router, prefix="/api/v1")
 app.include_router(coordinator_auth_router, prefix="/api/v1")
+app.include_router(coordinator_assistant_router, prefix="/api/v1")
 app.include_router(patient_appointments_router, prefix="/api/v1")
 app.include_router(coordinator_appointments_router, prefix="/api/v1")
 app.include_router(patient_conversations_router, prefix="/api/v1")

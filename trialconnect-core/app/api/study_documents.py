@@ -12,15 +12,22 @@ from fastapi.responses import FileResponse
 from pydantic import ValidationError
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
 from app.models.coordinator_account import CoordinatorAccount
+from app.models.participant import Patient
 from app.models.study_document import StudyDocument
-from app.schemas.study_document import StudyDocumentRead, StudyDocumentUpload
+from app.models.study_document_patient import StudyDocumentPatient
+from app.schemas.study_document import (
+    StudyDocumentPatientAssignmentUpdate,
+    StudyDocumentPatientRead,
+    StudyDocumentRead,
+    StudyDocumentUpload,
+)
 from app.services.coordinator_auth import require_coordinator
 
 router = APIRouter(prefix="/coordinator/study-documents", tags=["study documents"])
@@ -153,6 +160,7 @@ async def upload_study_document(
         document_type=metadata_form.document_type,
         version=metadata_form.version,
         document_status="pending_review",
+        patient_specific=False,
         effective_from=metadata_form.effective_from,
         effective_to=metadata_form.effective_to,
         original_filename=filename,
@@ -200,6 +208,129 @@ async def download_study_document(
         media_type="application/pdf",
         filename=document.original_filename,
     )
+
+
+@router.get(
+    "/{document_id}/patients",
+    response_model=list[StudyDocumentPatientRead],
+)
+async def list_study_document_patients(
+    document_id: uuid.UUID,
+    _coordinator: CoordinatorAccount = Depends(require_coordinator),
+    session: AsyncSession = Depends(get_db),
+) -> list[Patient]:
+    document = await session.get(StudyDocument, document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Study document not found.")
+    result = await session.execute(
+        select(Patient)
+        .join(StudyDocumentPatient, StudyDocumentPatient.patient_id == Patient.id)
+        .where(StudyDocumentPatient.document_id == document_id)
+        .order_by(Patient.family_name, Patient.given_name)
+    )
+    return list(result.scalars().all())
+
+
+@router.put(
+    "/{document_id}/patients",
+    response_model=list[StudyDocumentPatientRead],
+)
+async def assign_study_document_patients(
+    document_id: uuid.UUID,
+    assignment: StudyDocumentPatientAssignmentUpdate,
+    coordinator: CoordinatorAccount = Depends(require_coordinator),
+    session: AsyncSession = Depends(get_db),
+) -> list[Patient]:
+    document = await session.get(StudyDocument, document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Study document not found.")
+    result = await session.execute(
+        select(Patient).where(Patient.id.in_(assignment.patient_ids))
+    )
+    patients = list(result.scalars().all())
+    if len(patients) != len(assignment.patient_ids):
+        raise HTTPException(status_code=422, detail="One or more patients were not found.")
+    incompatible_patients = [
+        patient
+        for patient in patients
+        if patient.study_id != document.study_id
+        or (
+            patient.drug_id != document.drug_id
+            and not (
+                patient.drug_id is None
+                and document.protocol_id == "CDC-GENERAL-REFERENCE"
+            )
+        )
+        or (
+            document.protocol_id is not None
+            and document.protocol_id != "CDC-GENERAL-REFERENCE"
+            and patient.protocol_id != document.protocol_id
+        )
+        or (document.site_id is not None and patient.site_id != document.site_id)
+        or (document.study_arm is not None and patient.study_arm != document.study_arm)
+    ]
+    if incompatible_patients:
+        raise HTTPException(
+            status_code=422,
+            detail="All assigned patients must match the document's study, drug, and optional protocol, site, and arm.",
+        )
+
+    await session.execute(
+        delete(StudyDocumentPatient).where(
+            StudyDocumentPatient.document_id == document_id
+        )
+    )
+    session.add_all(
+        [
+            StudyDocumentPatient(
+                document_id=document_id,
+                patient_id=patient.id,
+                assigned_by=coordinator.id,
+            )
+            for patient in patients
+        ]
+    )
+    document.patient_specific = True
+    try:
+        await session.commit()
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        logger.error(
+            "study_document_patient_assignment_failed",
+            document_id=str(document_id),
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Could not save patient assignments.") from exc
+    return patients
+
+
+@router.post("/{document_id}/study-wide", response_model=StudyDocumentRead)
+async def make_study_document_study_wide(
+    document_id: uuid.UUID,
+    _coordinator: CoordinatorAccount = Depends(require_coordinator),
+    session: AsyncSession = Depends(get_db),
+) -> StudyDocument:
+    document = await session.get(StudyDocument, document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Study document not found.")
+    await session.execute(
+        delete(StudyDocumentPatient).where(
+            StudyDocumentPatient.document_id == document_id
+        )
+    )
+    document.patient_specific = False
+    try:
+        await session.commit()
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        logger.error(
+            "study_document_scope_update_failed",
+            document_id=str(document_id),
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Could not update document scope.") from exc
+    await session.refresh(document)
+    return document
 
 
 @router.post("/{document_id}/approve", response_model=StudyDocumentRead)
